@@ -1,0 +1,148 @@
+#!/bin/sh
+# nls-bookreader-epub control script.
+#
+# Lets the NLS eReader book reader open plain .epub files. The stock firmware
+# keeps Humanware's EPUB parser but only accepts the extension ".epubnls". Three
+# libraries compare against that literal:
+#
+#   libContentReader.so  supported-extension list, parser choice, shelf metadata
+#   libhwcommon.so       reading files inside the zip (".epubnls/" paths)
+#   libBreadCommon.so    the Book Reader's file list
+#
+# At boot this copies each stock library to tmpfs, checks its sha256 against the
+# firmware's patch table, rewrites ".epubnls" to ".epub" (same length, NUL
+# padded), checks the patched sha256 and bind-mounts the copy over /usr/lib.
+# Nothing on disk changes, and no firmware bytes ship with the package: the
+# tables hold only offsets and hashes. All three libraries are bound or none:
+# a partial set would list .epub books that then open empty.
+#
+# Every app loads these libraries once, so changes take effect on reboot. This
+# script runs from S61nls-bookreader-epub, before S62apps starts the apps.
+set -eu
+
+pkg=nls-bookreader-epub
+libdir=${NBE_LIBDIR:-/usr/lib}
+lib=${NBE_PKGLIB:-/opt/lib/$pkg}
+state=${NBE_STATE:-/opt/etc/$pkg}
+run=${NBE_RUN:-/run/$pkg}
+swv=${NBE_SW_VERSIONS:-/etc/sw-versions}
+log() { logger -t "$pkg" "$*" 2>/dev/null || :; }
+
+is_bound() { grep -q " $1 " /proc/mounts 2>/dev/null; }
+sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+
+fw_target() {
+    # e.g. "NLS_eReader_3.1.0_build4432" from the first line of /etc/sw-versions
+    read -r product version _ < "$swv" 2>/dev/null || return 1
+    printf '%s_%s' "$product" "$version"
+}
+
+table() {
+    t=$lib/patches/$(fw_target || echo none)
+    [ -f "$t" ] || return 1
+    printf '%s' "$t"
+}
+
+activation_allowed() {
+    # Only run under an active Cellshock unlock, matching the other packages.
+    [ -f /usr/lib/bread-boot/allowed.sh ] && [ ! -L /usr/lib/bread-boot/allowed.sh ] || return 1
+    . /usr/lib/bread-boot/allowed.sh
+    bread_boot_allowed
+}
+
+# Write the patched copies to $run. Fails, leaving nothing half done, unless every
+# library matches the stock hash and every copy comes out with the patched hash.
+prepare() {
+    t=$(table) || { echo "no patch table for $(fw_target || echo 'unknown firmware')" >&2; return 1; }
+    mkdir -p "$run"
+    rm -f "$run"/*.new
+    patch_copies "$t" && verify_copies "$t" && rc=0 || rc=1
+    if [ $rc -ne 0 ]; then
+        rm -f "$run"/*.new
+        return 1
+    fi
+    for f in "$run"/*.new; do
+        [ -f "$f" ] && mv -f "$f" "${f%.new}"
+    done
+    return 0
+}
+
+patch_copies() {
+    while read -r kind name a b; do
+        case "$kind" in
+            lib)
+                src=$libdir/$name
+                got=$(sha "$src")
+                if [ "$got" = "$b" ] && is_bound "$src"; then
+                    continue    # already ours from an earlier start
+                fi
+                [ "$got" = "$a" ] || { echo "$name: sha256 $got is not the stock file this table expects" >&2; return 1; }
+                cp "$src" "$run/$name.new" ;;
+            edit)
+                [ -f "$run/$name.new" ] || continue
+                printf "$b" | dd of="$run/$name.new" bs=1 seek=$((a)) conv=notrunc 2>/dev/null ;;
+            ''|\#*) ;;
+            *) echo "bad table line: $kind" >&2; return 1 ;;
+        esac
+    done < "$1"
+}
+
+verify_copies() {
+    while read -r kind name a b; do
+        [ "$kind" = lib ] && [ -f "$run/$name.new" ] || continue
+        got=$(sha "$run/$name.new")
+        [ "$got" = "$b" ] || { echo "$name: patched sha256 $got != $b" >&2; return 1; }
+    done < "$1"
+}
+
+check() {
+    table >/dev/null || { echo "$pkg: no patch table for $(fw_target || echo 'unknown firmware')" >&2; return 1; }
+    t=$(table)
+    while read -r kind name a b; do
+        [ "$kind" = lib ] || continue
+        got=$(sha "$libdir/$name")
+        [ "$got" = "$a" ] || [ "$got" = "$b" ] || { echo "$pkg: $name does not match this firmware's stock file" >&2; return 1; }
+    done < "$t"
+    echo "$pkg: OK for $(fw_target)"
+}
+
+start() {
+    [ -e "$state/enabled" ] || { log 'disabled; stock startup'; return 0; }
+    activation_allowed || { log 'firmware activation absent; stock startup'; return 0; }
+    prepare 2>/tmp/$pkg.err || { log "patch failed, reader stays stock: $(cat /tmp/$pkg.err)"; return 0; }
+    t=$(table)
+    while read -r kind name a b; do
+        [ "$kind" = lib ] || continue
+        is_bound "$libdir/$name" && continue
+        if ! mount --bind "$run/$name" "$libdir/$name"; then
+            log "bind $name failed; reverting to stock"
+            stop
+            return 0
+        fi
+    done < "$t"
+    log "active for $(fw_target)"
+}
+
+stop() {
+    for name in libContentReader.so libhwcommon.so libBreadCommon.so; do
+        is_bound "$libdir/$name" && umount "$libdir/$name" 2>/dev/null || :
+    done
+}
+
+status() {
+    if is_bound "$libdir/libContentReader.so"; then echo "$pkg active"; else echo "$pkg inactive"; fi
+}
+
+enable()  { mkdir -p "$state"; : > "$state/enabled"; echo "$pkg enabled (takes effect on reboot)"; }
+disable() { rm -f "$state/enabled"; echo "$pkg disabled (reverts to stock on reboot)"; }
+
+case "${1:-}" in
+    start)   start ;;
+    stop)    stop ;;
+    check)   check ;;
+    prepare) prepare ;;
+    enable)  enable ;;
+    disable) disable ;;
+    status)  status ;;
+    *) echo "usage: $0 {start|stop|enable|disable|check|status}" >&2; exit 2 ;;
+esac

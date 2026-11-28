@@ -1,0 +1,10 @@
+# nls-bookreader-epub patch table for NLS eReader 3.0.1 build 3486
+# lib  <name> <stock-sha256> <patched-sha256>
+# edit <name> <offset> <bytes, printf escapes>
+lib  libContentReader.so 2644e3684b068d3497fd89f01b26dba1f435f464d3e6311705a32f0e496f5091 4fd4369213fae41596424f4711bb5ef85340a8705e71bedeff4bea692c77e977
+edit libContentReader.so 0x1908ec .epub\000\000\000\000
+lib  libhwcommon.so 857d8bd56524b69944961d2e1722bc288fd7caf56a3c0b7c7986150dce570a1f 787f857fefbf83a9ed622e567934088d3508040c64e2bbfd50532e969c4802d5
+edit libhwcommon.so 0xc4024 .epub/\000\000\000\000
+edit libhwcommon.so 0xc4038 .epub\000\000\000\000
+lib  libBreadCommon.so 8e869be5a5d36c7e895a8422a7955fcc8a693c9efaf163c1e5cd1eb406175a95 3230dd7be1629943919a46efe0d14984f4237370d1a017fe26655e2aaf1c0c4f
+edit libBreadCommon.so 0x5dab8 .epub\000\000\000\000
